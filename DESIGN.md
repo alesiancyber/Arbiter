@@ -28,14 +28,14 @@ Enriched JSON Document
         ↓
 ┌─────────────────────┐
 │       Stage 1       │
-│  Signal Extraction  │ → Evaluate all tag conditions against document
-│                     │ → Append matched tags + scores to context
+│  Signal Extraction  │ → Evaluate all signal conditions against document
+│                     │ → Append matched signals + votes to context
 └────────┬────────────┘
          ↓
 ┌─────────────────────┐
 │       Stage 2       │
-│  Signal Evaluation  │ → Accumulate _score with per-tag contribution caps
-│                     │ → Write _score, _tags[], _tag_contributions
+│  Signal Evaluation  │ → Aggregate _score via weighted vote average
+│                     │ → Write _score, _signals[], _signal_contributions
 └────────┬────────────┘
          ↓
 ┌─────────────────────┐
@@ -62,55 +62,46 @@ Rules are authored in `.json` or `.yaml` files — structured, machine-readable,
 
 ### Signal File Structure
 
-Signals are grouped by domain into collection files. The loader flattens groups at load time — the engine receives a flat `Vec<Signal>`. Positive/negative grouping is for human authoring clarity only; the engine only sees vote values.
+Each signal file is a versioned flat array of signals. The loader discovers all signal files in the configured directory tree and flattens them into a single `Vec<Signal>` — the engine sees no file boundaries.
+
+File organisation is entirely up to the author. One file per domain, one file per signal, or `neg_authentication.json` / `pos_authentication.json` splits — all are valid. No structure is enforced.
 
 ```json
 {
-  "group": "authentication",
   "version": "1.0",
-  "signals": {
-    "positive": [
-      {
-        "id": "failed_login_malicious_ip",
-        "description": "Failed login attempt from a known malicious IP address",
-        "vote": 11,
-        "weight": 2,
-        "when": {
-          "and": [
-            { "field": "login.result", "eq": "7106" },
-            { "field": "ip.address.threat", "eq": "malicious" }
-          ]
-        }
+  "signals": [
+    {
+      "id": "failed_login_malicious_ip",
+      "description": "Failed login attempt from a known malicious IP address",
+      "vote": 11,
+      "when": {
+        "and": [
+          { "field": "login.result", "eq": "7106" },
+          { "field": "ip.address.threat", "eq": "malicious" }
+        ]
       }
-    ],
-    "negative": [
-      {
-        "id": "mfa_verified",
-        "description": "Successful MFA verification reduces risk",
-        "vote": 2,
-        "weight": 3,
-        "when": {
-          "field": "auth.mfa.result", "eq": "success"
-        }
+    },
+    {
+      "id": "mfa_verified",
+      "description": "Successful MFA verification — user proved identity with a second factor",
+      "vote": 3,
+      "when": {
+        "field": "auth.mfa.result", "eq": "success"
       }
-    ]
-  }
+    }
+  ]
 }
 ```
 
-> **Terminology:** Rule files use "signals". Internal Rust types and output document use "tags" (`_tags_matched`, `_tag_contributions`, `_tags_evaluated`) — the output vocabulary was locked in early and the internal naming follows it.
+> **Terminology:** Both rule files and internal types use "signals" throughout (`_signals_matched`, `_signal_contributions`, `_signals_evaluated`).
 
-### Signal Schema by Scoring System
-
-Signal fields depend on the active scoring system. The engine warns at load time if signal fields don't match.
+### Signal Schema
 
 ```json
-// weighted_vote (default)
-{ "id": "failed_login_malicious_ip", "vote": 11, "weight": 2, ... }
-
-// accumulator
-{ "id": "failed_login_malicious_ip", "score": 8, "max_contribution": 16, ... }
+{ "id": "failed_login_malicious_ip", "description": "...", "vote": 11, "when": { ... } }
 ```
+
+`description` is required — it is passed to the AI explanation layer.
 
 ### Determination File Structure
 
@@ -144,7 +135,7 @@ Signal fields depend on the active scoring system. The engine warns at load time
       "when": {
         "and": [
           { "field": "_score", "gt": 9.5 },
-          { "field": "_tags", "in": ["failed_login_malicious_ip"] }
+          { "field": "_signals", "in": ["failed_login_malicious_ip"] }
         ]
       }
     }
@@ -223,7 +214,7 @@ Conditions are structured JSON objects — no string expressions to parse. The c
 
 ```json
 { "field": "login.country", "in": ["CN", "RU", "KP"] }
-{ "field": "_tags",         "in": ["failed_login_malicious_ip"] }
+{ "field": "_signals",      "in": ["failed_login_malicious_ip"] }
 ```
 
 ### String Predicates (CEL + SIGMA)
@@ -300,14 +291,12 @@ Unordered co-occurrence uses `count`/`any`/`all` array predicates instead.
 
 ### Synthetic Context Fields
 
-Written into the evaluation context after Stage 1. Available in determination conditions only — the validator rejects them inside tag `when` blocks.
+Written into the evaluation context after Stage 1. Available in determination conditions only — the validator rejects them inside signal `when` blocks.
 
 ```json
-{ "field": "_score", "gt": 60 }
-{ "field": "_tags",  "in": ["tag_name"] }
+{ "field": "_score",   "gt": 60 }
+{ "field": "_signals", "in": ["signal_id"] }
 ```
-
-`has_tag` predicate dropped — use `{ "field": "_tags", "in": ["tag_name"] }` instead.
 
 ---
 
@@ -339,48 +328,41 @@ Scoring is a named, swappable component defined in engine config. The engine alw
 ### `ScoringSystem` Trait
 
 ```rust
-pub trait ScoringSystem {
-    fn score_signal(&self, signal: &Signal, matched: bool) -> Option<f64>;
-    fn aggregate(&self, votes: &[f64]) -> f64;
-    fn normalize(&self, raw: f64) -> f64;        // → 0.0–1.0
-    fn native_scale(&self) -> (f64, f64);        // (min, max) for threshold context
+pub trait ScoringSystem: Send + Sync {
+    fn weight_for_vote(&self, vote: u8) -> u64;
+    fn aggregate(&self, matched: &[Signal]) -> f64;
+    fn forced_outcome_for_vote(&self, vote: u8) -> Option<Outcome>;
+    fn native_scale(&self) -> (f64, f64);   // (min, max) — (0.0, 14.0) for weighted_vote
 }
 ```
 
-### Built-in Systems
+### `weighted_vote` — Default and Only Built-in
 
-| Name | Description |
-|---|---|
-| `weighted_vote` | **Default.** 1-14 pH scale. Weighted average of matched signal votes. |
-| `accumulator` | v1 model. Signed integer accumulation with `max_contribution` caps. |
-| `percentile` | 0-100. Percentage of maximum possible score. |
-| `onnx` | Adopter-supplied ONNX model. Engine runs local inference via `ort`. |
-| `custom` | Config-defined scale and aggregation function. |
+Modeled on the pH scale. Distance from 7 determines vote weight exponentially, preventing floods of weak signals from overpowering a single critical one.
 
-### `weighted_vote` — Default
+**Score formula:** `Σ(vote_i × weight_i) / Σ(weight_i)` — result always stays in 0–14 range.
 
-Modeled on the pH scale. Distance from 7 determines vote weight exponentially, preventing floods of weak signals from overpowering a single critical one. Average of all matched signal votes produces the final score.
+Signals with vote=7 (weight=0) are excluded from aggregation. Defaults to 7.0 when no matched signal casts a vote.
 
-| Range | Meaning |
-|---|---|
-| 1–3 | Confident benign — known good behavior |
-| 4–6 | Leaning benign — soft indicators of good |
-| 7 | Neutral — present but non-directional |
-| 8–10 | Leaning malicious — soft risk indicators |
-| 11–13 | Confident malicious — strong risk indicators |
-| 14 | Certain malicious — maps to forced determination |
+| Vote | Distance | Weight | Meaning |
+|---|---|---|---|
+| 0    | 7 | 64 | Certain benign — **forced close** |
+| 1    | 6 | 32 | Confident benign |
+| 2    | 5 | 16 | Strong benign |
+| 3    | 4 | 8  | Leaning benign |
+| 4    | 3 | 4  | Soft benign |
+| 5    | 2 | 2  | Weak benign |
+| 6    | 1 | 1  | Slight benign |
+| 7    | 0 | 0  | Neutral — non-directional |
+| 8    | 1 | 1  | Slight malicious |
+| 9    | 2 | 2  | Weak malicious |
+| 10   | 3 | 4  | Soft malicious |
+| 11   | 4 | 8  | Leaning malicious |
+| 12   | 5 | 16 | Strong malicious |
+| 13   | 6 | 32 | Confident malicious |
+| 14   | 7 | 64 | Certain malicious — **forced escalate** |
 
-Signal schema: `{ "vote": 11, "weight": 2 }` — vote is the directional value, weight multiplies its influence in the average.
-
-### `accumulator` — v1 Model
-
-| Property | Behaviour |
-|---|---|
-| `score` | Raw signed integer — positive adds, negative subtracts |
-| `max_contribution` | Absolute cap on total contribution from one signal |
-| `_score` | Sum of all matched contributions, capped per signal |
-
-Signals that match multiple times accumulate up to `max_contribution` and no further.
+**Forced outcomes:** vote=0 and vote=14 trigger forced determinations (close and escalate respectively) via `forced_outcome_for_vote()`, independent of what other matched signals score.
 
 ---
 
@@ -405,11 +387,11 @@ Signals that match multiple times accumulate up to `max_contribution` and no fur
 Every condition node records its evaluation result. Built automatically as the AST walks.
 
 ```
-tag "failed_login_malicious_ip" → MATCHED (score: 8, contribution: 8)
+signal "failed_login_malicious_ip" → MATCHED (vote: 11)
   login.result == "7106"          → PASS  (actual: "7106")
   ip.address.threat == "malicious"→ PASS  (actual: "malicious")
 
-tag "burst_failures" → NOT MATCHED
+signal "burst_failures" → NOT MATCHED
   logins[*].result count(eq "failure") gt 5 → FAIL (actual: 3)
 
 determination "block_known_bad" → FIRED
@@ -444,9 +426,9 @@ The engine enriches the input document in place — same document returned with 
     { "id": "block_known_bad", "kind": "forced" },
     { "id": "review_high_risk", "kind": "scored", "score_at_evaluation": 10.8 }
   ],
-  "_tags_matched": ["failed_login_malicious_ip", "tor_exit_auth_failure"],
-  "_tags_evaluated": 12,
-  "_tag_contributions": {
+  "_signals_matched": ["failed_login_malicious_ip", "tor_exit_auth_failure"],
+  "_signals_evaluated": 12,
+  "_signal_contributions": {
     "failed_login_malicious_ip": 11,
     "tor_exit_auth_failure": 9
   },
@@ -502,7 +484,7 @@ Reason:
 
 The score value and `_missing_fields` list together are the confidence signal — no separate confidence scale. Confidence is degraded when:
 - Fields referenced in matched conditions were absent from the document
-- Matched tag conditions relied on stale timestamp data
+- Matched signal conditions relied on stale timestamp data
 - Score is near a threshold boundary
 
 ---
@@ -517,7 +499,7 @@ src/
 ├── main.rs                     ← binary entry point
 ├── types/
 │   ├── outcome.rs              ← Outcome enum: Escalate/Review/Close
-│   └── tag.rs                  ← TagMatch, TagAccumulator structs
+│   └── signal.rs               ← Signal struct (id, description, vote)
 ├── field/
 │   └── resolver.rs             ← resolve() + resolve_all() via serde_json_path (RFC 9535)
 ├── predicate/
@@ -535,15 +517,14 @@ src/
 ├── scoring/
 │   ├── mod.rs
 │   ├── system.rs               ← ScoringSystem trait
-│   ├── weighted_vote.rs        ← 1-14 pH scale, weighted average (default)
-│   └── accumulator.rs          ← v1 signed integer with max_contribution cap
+│   └── weighted_vote.rs        ← 0-14 pH scale, exponential weighted average (default)
 ├── determination/
 │   ├── mod.rs
 │   ├── rule.rs                 ← DeterminationRule struct (serde-deserializable)
 │   └── resolver.rs             ← forced → scored → default resolution
 ├── engine/
 │   ├── mod.rs
-│   ├── context.rs              ← EvalContext: document + mutable state (_score, _tags)
+│   ├── context.rs              ← EvalContext: document + mutable state (_score, _signals)
 │   └── pipeline.rs             ← run_pipeline(doc, ruleset) -> EngineResult
 ├── output/
 │   ├── mod.rs
@@ -583,14 +564,13 @@ src/
 
 ### Phase 1 — Engine Core
 - `error.rs` ✓
-- `types/outcome.rs`, `types/tag.rs` ✓
+- `types/outcome.rs`, `types/signal.rs` ✓
 - `field/resolver.rs` ✓
 - `predicate/types.rs`, `predicate/eval.rs` ✓
 - `condition/node.rs`, `condition/evaluator.rs` ✓
 - `trace/status.rs`, `trace/node.rs` ✓
-- `scoring/system.rs` — ScoringSystem trait
-- `scoring/weighted_vote.rs` — default implementation
-- `scoring/accumulator.rs` — v1 implementation
+- `scoring/system.rs` — ScoringSystem trait ✓
+- `scoring/weighted_vote.rs` — 0-14 pH scale, exponential weighted average ✓
 - `engine/context.rs` — EvalContext
 - `determination/rule.rs` + `determination/resolver.rs`
 - `engine/pipeline.rs` — end-to-end orchestration
@@ -601,7 +581,7 @@ src/
 - `loader/sigma.rs` — Sigma detection + translation (warn on unsupported constructs)
 - `loader/hot_reload.rs` — `Arc<RwLock<RuleSet>>` hot swap
 - Rule versioning — hash of loaded rule set written to `_rule_version`
-- Load-time semantic validation (forbidden `_score`/`_tags` in signal `when` blocks)
+- Load-time semantic validation (forbidden `_score`/`_signals` in signal `when` blocks)
 - Load-time scoring system compatibility check
 
 ### Phase 3 — Trace & Output
@@ -649,10 +629,10 @@ src/
 
 ## Success Criteria for V1
 
-- Engine processes a medium rule set (50–200 tags) at >10,000 events/sec on a single core
+- Engine processes a medium rule set (50–200 signals) at >10,000 events/sec on a single core
 - All condition predicates produce correct trace output including actual values and SKIP nodes
 - Forced positive determination correctly overrides forced negative on conflict
-- Score accumulation respects per-tag `max_contribution` caps
+- vote=0 and vote=14 signals trigger forced determinations (close and escalate respectively)
 - Async explanation worker produces coherent analyst notes without blocking engine throughput
 - Hot reload swaps rule set with zero evaluation errors on in-flight documents
 - Output document is self-contained — trace, score, outcome, explanation, missing fields, rule version all present

@@ -4,16 +4,15 @@
 
 - [x] `error.rs` — crate-wide error enum
 - [x] `types/outcome.rs` — Outcome enum (Escalate/Review/Close)
-- [x] `types/tag.rs` — TagMatch, TagAccumulator (accumulator scoring only — will gain ScoringSystem trait peer)
+- [x] `types/signal.rs` — Signal struct (id, description, vote)
 - [x] `field/resolver.rs` — JSONPath adapter (serde_json_path, RFC 9535)
 - [x] `predicate/types.rs` — Predicate enum, ComparisonOp, parse_go_duration
 - [x] `predicate/eval.rs` — all predicate evaluation logic
 - [x] `condition/node.rs` — ConditionNode enum (serde JSON deserialization), LeafPredicate, CountOp with `where`
 - [x] `condition/evaluator.rs` — AND/OR/NOT tree walker → (bool, TraceNode)
 - [x] `trace/status.rs` + `trace/node.rs` — EvalStatus (Pass/Fail/Skip), TraceNode types
-- [ ] `scoring/system.rs` — ScoringSystem trait (score_signal, aggregate, normalize → 0.0–1.0)
-- [ ] `scoring/weighted_vote.rs` — 1-14 pH scale, weighted average, default system
-- [ ] `scoring/accumulator.rs` — v1 signed integer with max_contribution cap (named impl, not default)
+- [x] `scoring/system.rs` — ScoringSystem trait
+- [x] `scoring/weighted_vote.rs` — 0-14 pH scale, exponential weighted average, default system
 - [ ] `engine/context.rs` — EvalContext (document + mutable _score, _tags, missing_fields)
 - [ ] `determination/rule.rs` — DeterminationRule struct (serde-deserializable, includes actions)
 - [ ] `determination/resolver.rs` — forced → scored → default; records all fired determinations
@@ -25,7 +24,7 @@
 - [ ] `loader/file_loader.rs` — load + deserialize `.json`/`.yaml` rule files from directory tree
 - [ ] `loader/sigma.rs` — Sigma `.yml` detection, translation to internal AST
 - [ ] `loader/hot_reload.rs` — `Arc<RwLock<RuleSet>>` hot swap, zero downtime
-- [ ] Load-time semantic validation (forbidden `_score`/`_tags` in signal `when` blocks, path syntax)
+- [ ] Load-time semantic validation (forbidden `_score`/`_signals` in signal `when` blocks, path syntax)
 - [ ] Load-time scoring system compatibility check (warn if signal fields don't match active system)
 - [ ] Load-time Sigma warning for unsupported constructs (`near`, `by` grouping) — never silent
 - [ ] Rule versioning — hash of loaded rule set → `_rule_version`
@@ -35,7 +34,7 @@
 - [ ] `output/confidence.rs` — degrade on missing fields, stale timestamps, threshold proximity
 - [ ] `output/assembler.rs` — assemble all `_` fields into enriched output document
   - `_score`, `_outcome`, `_determination`, `_determinations_fired`
-  - `_tags_matched`, `_tags_evaluated`, `_tag_contributions`
+  - `_signals_matched`, `_signals_evaluated`, `_signal_contributions`
   - `_actions`, `_actions_source`, `_rule_version`, `_confidence`
   - `_trace`, `_explanation`, `_missing_fields`
 

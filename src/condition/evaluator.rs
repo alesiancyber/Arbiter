@@ -1,7 +1,7 @@
 use crate::condition::node::{ConditionNode, LeafPredicate};
 use crate::error::Result;
 use crate::predicate::eval::eval_predicate;
-use crate::predicate::types::Predicate;
+use crate::predicate::types::{ElementTest, Predicate};
 use crate::trace::node::TraceNode;
 use crate::trace::status::EvalStatus;
 use serde_json::Value;
@@ -102,7 +102,10 @@ fn skip_trace(node: &ConditionNode) -> TraceNode {
             child: Box::new(skip_trace(not)),
         },
         ConditionNode::Leaf(leaf) => TraceNode::Leaf {
-            expr: leaf.field.as_deref().unwrap_or("(unknown)").to_string(),
+            expr: leaf.field.as_deref()
+                .or_else(|| leaf.exists.as_deref())
+                .unwrap_or("(unknown)")
+                .to_string(),
             status: EvalStatus::Skip,
             actual_value: None,
             expected_value: None,
@@ -117,14 +120,14 @@ fn format_expr(pred: &Predicate) -> String {
         Predicate::Contains   { path, substring }    => format!("{path} contains {substring:?}"),
         Predicate::StartsWith { path, prefix }       => format!("{path} starts_with {prefix:?}"),
         Predicate::EndsWith   { path, suffix }       => format!("{path} ends_with {suffix:?}"),
-        Predicate::Regex      { path, pattern }      => format!("{path} matches {pattern:?}"),
+        Predicate::Regex      { path, compiled }      => format!("{path} matches {:?}", compiled.as_str()),
         Predicate::In         { path, values }       => format!("{path} in {values:?}"),
         Predicate::Size       { path, op, threshold }  => format!("size({path}) {} {threshold}", op.as_str()),
         Predicate::Cidr       { path, cidr }         => format!("{path} cidr {cidr}"),
         Predicate::Within     { path, window }       => format!("{path} within {}s", window.as_secs()),
         Predicate::Exists     { path }               => format!("exists({path})"),
-        Predicate::Any  { path, op, value }          => format!("{path}[*] any({} {value})", op.as_str()),
-        Predicate::All  { path, op, value }          => format!("{path}[*] all({} {value})", op.as_str()),
+        Predicate::Any  { path, test }               => format!("{path}[*] any({})", format_element_test(test)),
+        Predicate::All  { path, test }               => format!("{path}[*] all({})", format_element_test(test)),
         Predicate::Count { path, filter, op, threshold } => match filter {
             Some((fop, fval)) => format!("{path}[*] count(where {} {fval}) {} {threshold}", fop.as_str(), op.as_str()),
             None              => format!("{path}[*] count {} {threshold}", op.as_str()),
@@ -137,13 +140,25 @@ fn format_expr(pred: &Predicate) -> String {
     }
 }
 
+fn format_element_test(test: &ElementTest) -> String {
+    match test {
+        ElementTest::Comparison { op, value } => format!("{} {value}", op.as_str()),
+        ElementTest::Contains(sub)   => format!("contains {sub:?}"),
+        ElementTest::StartsWith(pfx) => format!("starts_with {pfx:?}"),
+        ElementTest::EndsWith(sfx)   => format!("ends_with {sfx:?}"),
+        ElementTest::Regex(re)       => format!("matches {:?}", re.as_str()),
+    }
+}
+
 fn expected_for_trace(pred: &Predicate) -> Option<Value> {
     match pred {
         Predicate::Comparison { value, .. }     => Some(value.clone()),
         Predicate::In { values, .. }            => Some(Value::Array(values.clone())),
         Predicate::Size { threshold, .. }       => Some(Value::Number((*threshold).into())),
-        Predicate::Any  { value, .. }           => Some(value.clone()),
-        Predicate::All  { value, .. }           => Some(value.clone()),
+        Predicate::Any { test, .. } | Predicate::All { test, .. } => match test {
+            ElementTest::Comparison { value, .. } => Some(value.clone()),
+            _ => None,
+        },
         Predicate::Count { threshold, .. }      => Some(Value::Number((*threshold).into())),
         Predicate::CountDistinct { threshold, .. } => Some(Value::Number((*threshold).into())),
         _ => None,
@@ -294,5 +309,24 @@ mod tests {
         assert_eq!(status, &EvalStatus::Skip);
         assert_eq!(or_children[0].status(), &EvalStatus::Skip);
         assert_eq!(or_children[1].status(), &EvalStatus::Skip);
+    }
+
+    #[test]
+    fn skip_trace_exists_leaf_shows_path_not_unknown() {
+        // An `exists` leaf has no `field` key. skip_trace must fall through to
+        // `leaf.exists` so the skipped node shows the path, not "(unknown)".
+        let node: ConditionNode = serde_json::from_value(json!({
+            "and": [
+                { "field": "login.result", "eq": "success" }, // fails → second skipped
+                { "exists": "user.risk_score" }
+            ]
+        })).unwrap();
+
+        let (_, trace) = eval_condition(&node, &doc()).unwrap();
+        let TraceNode::And { children, .. } = trace else { panic!("expected And") };
+        assert_eq!(children[1].status(), &EvalStatus::Skip);
+
+        let TraceNode::Leaf { expr, .. } = &children[1] else { panic!("expected Leaf") };
+        assert_eq!(expr, "user.risk_score", "skipped exists leaf must show path, not '(unknown)'");
     }
 }

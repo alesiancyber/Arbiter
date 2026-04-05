@@ -1,6 +1,6 @@
 use crate::error::{EngineError, Result};
 use crate::field::resolver::{resolve, resolve_all};
-use crate::predicate::types::{ComparisonOp, Predicate};
+use crate::predicate::types::{ComparisonOp, ElementTest, Predicate};
 use ipnet::IpNet;
 use regex::Regex;
 use serde_json::Value;
@@ -21,14 +21,14 @@ pub fn eval_predicate(pred: &Predicate, doc: &Value) -> Result<(bool, Option<Val
         Predicate::Contains   { path, substring }   => eval_contains(path, substring, doc),
         Predicate::StartsWith { path, prefix }      => eval_starts_with(path, prefix, doc),
         Predicate::EndsWith   { path, suffix }      => eval_ends_with(path, suffix, doc),
-        Predicate::Regex      { path, pattern }     => eval_regex(path, pattern, doc),
+        Predicate::Regex      { path, compiled }     => eval_regex(path, compiled, doc),
         Predicate::In         { path, values }      => eval_in(path, values, doc),
         Predicate::Size       { path, op, threshold } => eval_size(path, op, *threshold, doc),
         Predicate::Cidr       { path, cidr }        => eval_cidr(path, cidr, doc),
         Predicate::Within     { path, window }      => eval_within(path, window.as_secs(), doc),
         Predicate::Exists     { path }              => eval_exists(path, doc),
-        Predicate::Any        { path, op, value }   => eval_any(path, op, value, doc),
-        Predicate::All        { path, op, value }   => eval_all(path, op, value, doc),
+        Predicate::Any        { path, test }         => eval_any(path, test, doc),
+        Predicate::All        { path, test }         => eval_all(path, test, doc),
         Predicate::Count      { path, filter, op, threshold } => {
             eval_count(path, filter.as_ref(), op, *threshold, doc)
         }
@@ -94,15 +94,11 @@ fn eval_ends_with(path: &str, suffix: &str, doc: &Value) -> Result<(bool, Option
     }
 }
 
-fn eval_regex(path: &str, pattern: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
-    let re = Regex::new(pattern).map_err(|e| EngineError::InvalidRegex {
-        pattern: pattern.to_string(),
-        reason: e.to_string(),
-    })?;
+fn eval_regex(path: &str, compiled: &Regex, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
         Some(actual) => {
-            let matched = actual.as_str().map_or(false, |s| re.is_match(s));
+            let matched = actual.as_str().map_or(false, |s| compiled.is_match(s));
             Ok((matched, Some(actual.clone()), false))
         }
     }
@@ -185,29 +181,29 @@ fn eval_exists(path: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
 
 // ─── Array aggregations ───────────────────────────────────────────────────────
 
-fn eval_any(
-    path: &str,
-    op: &ComparisonOp,
-    expected: &Value,
-    doc: &Value,
-) -> Result<(bool, Option<Value>, bool)> {
+fn apply_element_test(test: &ElementTest, value: &Value) -> bool {
+    match test {
+        ElementTest::Comparison { op, value: expected } => compare_values(value, op, expected),
+        ElementTest::Contains(sub)    => value.as_str().map_or(false, |s| s.contains(sub.as_str())),
+        ElementTest::StartsWith(pfx)  => value.as_str().map_or(false, |s| s.starts_with(pfx.as_str())),
+        ElementTest::EndsWith(sfx)    => value.as_str().map_or(false, |s| s.ends_with(sfx.as_str())),
+        ElementTest::Regex(re)        => value.as_str().map_or(false, |s| re.is_match(s)),
+    }
+}
+
+fn eval_any(path: &str, test: &ElementTest, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     let values = resolve_all(doc, path)?;
-    let matched = !values.is_empty() && values.iter().any(|v| compare_values(v, op, expected));
+    let matched = !values.is_empty() && values.iter().any(|v| apply_element_test(test, v));
     Ok((matched, None, false))
 }
 
-fn eval_all(
-    path: &str,
-    op: &ComparisonOp,
-    expected: &Value,
-    doc: &Value,
-) -> Result<(bool, Option<Value>, bool)> {
+fn eval_all(path: &str, test: &ElementTest, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     let values = resolve_all(doc, path)?;
     // Conservative: empty array → false. Vacuous truth is misleading in a security context.
     if values.is_empty() {
         return Ok((false, None, false));
     }
-    let matched = values.iter().all(|v| compare_values(v, op, expected));
+    let matched = values.iter().all(|v| apply_element_test(test, v));
     Ok((matched, None, false))
 }
 
@@ -331,6 +327,7 @@ fn compare_f64(actual: f64, op: &ComparisonOp, expected: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::predicate::types::ElementTest;
     use serde_json::json;
     use std::time::Duration;
 
@@ -414,16 +411,20 @@ mod tests {
     fn regex_matches_pattern() {
         let pred = Predicate::Regex {
             path: "url.path".into(),
-            pattern: r"^/admin/.*\.php$".into(),
+            compiled: regex::Regex::new(r"^/admin/.*\.php$").unwrap(),
         };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
     }
 
     #[test]
-    fn regex_bad_pattern_is_error() {
-        let pred = Predicate::Regex { path: "url.path".into(), pattern: "[invalid".into() };
-        assert!(eval_predicate(&pred, &doc()).is_err());
+    fn regex_bad_pattern_is_error_via_to_predicate() {
+        use crate::condition::node::ConditionNode;
+        let node: ConditionNode = serde_json::from_value(
+            json!({ "field": "url.path", "matches": "[invalid" })
+        ).unwrap();
+        let crate::condition::node::ConditionNode::Leaf(leaf) = node else { panic!() };
+        assert!(leaf.to_predicate().is_err());
     }
 
     #[test]
@@ -488,22 +489,50 @@ mod tests {
     fn any_matches_when_one_element_satisfies() {
         let pred = Predicate::Any {
             path: "logins[*].result".into(),
-            op: ComparisonOp::Eq,
-            value: json!("success"),
+            test: ElementTest::Comparison { op: ComparisonOp::Eq, value: json!("success") },
         };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
     }
 
     #[test]
+    fn any_matches_with_string_contains() {
+        let pred = Predicate::Any {
+            path: "logins[*].country".into(),
+            test: ElementTest::Contains("N".into()),
+        };
+        let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(matched); // "CN" contains "N"
+    }
+
+    #[test]
+    fn any_matches_with_regex() {
+        let pred = Predicate::Any {
+            path: "logins[*].country".into(),
+            test: ElementTest::Regex(regex::Regex::new("^C").unwrap()),
+        };
+        let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(matched); // "CN" matches ^C
+    }
+
+    #[test]
     fn all_fails_when_not_every_element_matches() {
         let pred = Predicate::All {
             path: "logins[*].result".into(),
-            op: ComparisonOp::Eq,
-            value: json!("failure"),
+            test: ElementTest::Comparison { op: ComparisonOp::Eq, value: json!("failure") },
         };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(!matched); // one element is "success"
+    }
+
+    #[test]
+    fn all_passes_with_string_predicate() {
+        let pred = Predicate::All {
+            path: "logins[*].result".into(),
+            test: ElementTest::Contains("".into()), // every string contains ""
+        };
+        let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(matched);
     }
 
     #[test]
@@ -608,5 +637,158 @@ mod tests {
         };
         let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
         assert!(!matched);
+    }
+
+    // ── value_eq cross-type ───────────────────────────────────────────────────
+
+    #[test]
+    fn eq_integer_and_float_compare_equal() {
+        // json!(1) is stored as i64, json!(1.0) as f64 — value_eq must treat them as equal.
+        let pred = Predicate::Comparison {
+            path: "login.attempts".into(),
+            op: ComparisonOp::Eq,
+            value: json!(3.0), // doc has integer 3
+        };
+        let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(matched, "integer 3 and float 3.0 should compare equal");
+    }
+
+    #[test]
+    fn in_integer_matches_float_equivalent() {
+        // value_eq is used inside eval_in — cross-type should work there too.
+        let pred = Predicate::In {
+            path: "login.attempts".into(),
+            values: vec![json!(3.0)], // doc has integer 3
+        };
+        let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(matched, "in: integer 3 should match float 3.0 in list");
+    }
+
+    // ── any / all on empty array ──────────────────────────────────────────────
+
+    #[test]
+    fn any_on_empty_array_is_false() {
+        let d = json!({ "events": [] });
+        let pred = Predicate::Any {
+            path: "events[*].type".into(),
+            test: ElementTest::Comparison { op: ComparisonOp::Eq, value: json!("login") },
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn all_on_empty_array_is_false() {
+        // Conservative: vacuous truth is misleading in a security context.
+        let d = json!({ "devices": [] });
+        let pred = Predicate::All {
+            path: "devices[*].trusted".into(),
+            test: ElementTest::Comparison { op: ComparisonOp::Eq, value: json!(true) },
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched, "all on empty array must be false, not vacuously true");
+    }
+
+    // ── size on string ────────────────────────────────────────────────────────
+
+    #[test]
+    fn size_reports_string_length() {
+        let d = json!({ "token": "abcde" });
+        let pred = Predicate::Size {
+            path: "token".into(),
+            op: ComparisonOp::Eq,
+            threshold: 5,
+        };
+        let (matched, actual, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(matched);
+        assert_eq!(actual, Some(json!(5)));
+    }
+
+    // ── numeric aggregations on empty array ───────────────────────────────────
+
+    #[test]
+    fn sum_on_empty_array_is_false() {
+        let d = json!({ "transactions": [] });
+        let pred = Predicate::Sum {
+            path: "transactions[*].amount".into(),
+            op: ComparisonOp::Gt,
+            threshold: 0.0,
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn min_on_empty_array_is_false() {
+        let d = json!({ "scores": [] });
+        let pred = Predicate::Min {
+            path: "scores[*]".into(),
+            op: ComparisonOp::Lt,
+            threshold: 100.0,
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn max_on_empty_array_is_false() {
+        let d = json!({ "scores": [] });
+        let pred = Predicate::Max {
+            path: "scores[*]".into(),
+            op: ComparisonOp::Gt,
+            threshold: 0.0,
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn avg_on_empty_array_is_false() {
+        let d = json!({ "scores": [] });
+        let pred = Predicate::Avg {
+            path: "scores[*]".into(),
+            op: ComparisonOp::Gt,
+            threshold: 0.0,
+        };
+        let (matched, _, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn count_on_empty_array_is_zero() {
+        let d = json!({ "events": [] });
+        let pred = Predicate::Count {
+            path: "events[*]".into(),
+            filter: None,
+            op: ComparisonOp::Eq,
+            threshold: 0,
+        };
+        let (matched, actual, _) = eval_predicate(&pred, &d).unwrap();
+        assert!(matched);
+        assert_eq!(actual, Some(json!(0)));
+    }
+
+    // ── string predicates on non-string field ─────────────────────────────────
+
+    #[test]
+    fn contains_on_numeric_field_is_false_not_error() {
+        let pred = Predicate::Contains {
+            path: "login.attempts".into(), // integer, not a string
+            substring: "3".into(),
+        };
+        let (matched, _, absent) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(!matched);
+        assert!(!absent); // field is present — just not a string
+    }
+
+    #[test]
+    fn starts_with_on_numeric_field_is_false_not_error() {
+        let pred = Predicate::StartsWith {
+            path: "login.attempts".into(),
+            prefix: "3".into(),
+        };
+        let (matched, _, absent) = eval_predicate(&pred, &doc()).unwrap();
+        assert!(!matched);
+        assert!(!absent);
     }
 }

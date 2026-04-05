@@ -1,5 +1,5 @@
 pub mod outcome;
-pub mod tag;
+pub mod signal;
 
 pub use outcome::Outcome;
-pub use tag::{TagAccumulator, TagMatch};
+pub use signal::Signal;

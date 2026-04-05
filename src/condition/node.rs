@@ -1,5 +1,6 @@
 use crate::error::{EngineError, Result};
-use crate::predicate::types::{parse_go_duration, ComparisonOp, Predicate};
+use crate::predicate::types::{parse_go_duration, ComparisonOp, ElementTest, Predicate};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -64,9 +65,9 @@ pub struct LeafPredicate {
     // Size — string length or array length
     pub size: Option<OpSpec>,
 
-    // Array aggregations
-    pub any:            Option<OpSpec>,
-    pub all:            Option<OpSpec>,
+    // Array aggregations — any/all support string predicates via AggElementSpec
+    pub any:            Option<AggElementSpec>,
+    pub all:            Option<AggElementSpec>,
     pub count:          Option<CountOp>,
     pub count_distinct: Option<OpSpec>,
     pub sum:            Option<OpSpec>,
@@ -111,6 +112,63 @@ impl OpSpec {
     pub fn to_f64_threshold(&self) -> Option<(ComparisonOp, f64)> {
         let (op, val) = self.to_comparison()?;
         val.as_f64().map(|n| (op, n))
+    }
+}
+
+/// Element test spec for `any` and `all` array aggregations.
+///
+/// Supports all single-value predicate kinds: comparison operators and string
+/// predicates. The first non-None field wins (string predicates take priority
+/// over comparison ops to match the same ordering used in `LeafPredicate`).
+///
+/// Used only by `any` and `all` — numeric aggregations (`sum`, `min`, etc.)
+/// use `OpSpec` which only holds comparison operators.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AggElementSpec {
+    // Comparison operators
+    pub eq:  Option<Value>,
+    pub neq: Option<Value>,
+    pub gt:  Option<Value>,
+    pub gte: Option<Value>,
+    pub lt:  Option<Value>,
+    pub lte: Option<Value>,
+    // String predicates
+    pub contains:    Option<String>,
+    pub starts_with: Option<String>,
+    pub ends_with:   Option<String>,
+    pub matches:     Option<String>,
+}
+
+impl AggElementSpec {
+    pub fn to_element_test(&self) -> Result<ElementTest> {
+        // String predicates first — matches LeafPredicate operator precedence.
+        if let Some(sub) = &self.contains {
+            return Ok(ElementTest::Contains(sub.clone()));
+        }
+        if let Some(pfx) = &self.starts_with {
+            return Ok(ElementTest::StartsWith(pfx.clone()));
+        }
+        if let Some(sfx) = &self.ends_with {
+            return Ok(ElementTest::EndsWith(sfx.clone()));
+        }
+        if let Some(pat) = &self.matches {
+            let compiled = Regex::new(pat).map_err(|e| EngineError::InvalidRegex {
+                pattern: pat.clone(),
+                reason: e.to_string(),
+            })?;
+            return Ok(ElementTest::Regex(compiled));
+        }
+        // Comparison operators
+        if let Some(v) = &self.eq  { return Ok(ElementTest::Comparison { op: ComparisonOp::Eq,  value: v.clone() }); }
+        if let Some(v) = &self.neq { return Ok(ElementTest::Comparison { op: ComparisonOp::Neq, value: v.clone() }); }
+        if let Some(v) = &self.gt  { return Ok(ElementTest::Comparison { op: ComparisonOp::Gt,  value: v.clone() }); }
+        if let Some(v) = &self.gte { return Ok(ElementTest::Comparison { op: ComparisonOp::Gte, value: v.clone() }); }
+        if let Some(v) = &self.lt  { return Ok(ElementTest::Comparison { op: ComparisonOp::Lt,  value: v.clone() }); }
+        if let Some(v) = &self.lte { return Ok(ElementTest::Comparison { op: ComparisonOp::Lte, value: v.clone() }); }
+
+        Err(EngineError::Internal(
+            "any/all element spec has no recognized operator".into(),
+        ))
     }
 }
 
@@ -161,7 +219,11 @@ impl LeafPredicate {
             return Ok(Predicate::EndsWith { path, suffix: sfx.clone() });
         }
         if let Some(pat) = &self.matches {
-            return Ok(Predicate::Regex { path, pattern: pat.clone() });
+            let compiled = Regex::new(pat).map_err(|e| EngineError::InvalidRegex {
+                pattern: pat.clone(),
+                reason: e.to_string(),
+            })?;
+            return Ok(Predicate::Regex { path, compiled });
         }
 
         // Value in literal list
@@ -190,16 +252,12 @@ impl LeafPredicate {
 
         // Array aggregations
         if let Some(spec) = &self.any {
-            let (op, value) = spec.to_comparison().ok_or_else(|| {
-                EngineError::Internal(format!("any on '{path}': missing comparison"))
-            })?;
-            return Ok(Predicate::Any { path, op, value });
+            let test = spec.to_element_test()?;
+            return Ok(Predicate::Any { path, test });
         }
         if let Some(spec) = &self.all {
-            let (op, value) = spec.to_comparison().ok_or_else(|| {
-                EngineError::Internal(format!("all on '{path}': missing comparison"))
-            })?;
-            return Ok(Predicate::All { path, op, value });
+            let test = spec.to_element_test()?;
+            return Ok(Predicate::All { path, test });
         }
         if let Some(count_op) = &self.count {
             let filter = count_op.r#where.as_ref().and_then(|w| w.to_comparison());
@@ -378,5 +436,79 @@ mod tests {
             let ConditionNode::Leaf(leaf) = node else { panic!("{name}: expected Leaf") };
             leaf.to_predicate().expect(name);
         }
+    }
+
+    #[test]
+    fn any_supports_comparison_op() {
+        let node = parse(json!({ "field": "logins[*].result", "any": { "eq": "failure" } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        let pred = leaf.to_predicate().unwrap();
+        assert!(matches!(pred, Predicate::Any { .. }));
+    }
+
+    #[test]
+    fn any_supports_string_predicate() {
+        let node = parse(json!({ "field": "events[*].user_agent", "any": { "contains": "sqlmap" } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        let pred = leaf.to_predicate().unwrap();
+        assert!(matches!(pred, Predicate::Any { .. }));
+    }
+
+    #[test]
+    fn deserializes_size() {
+        let node = parse(json!({ "field": "event.payload", "size": { "gt": 10000 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        let pred = leaf.to_predicate().unwrap();
+        assert!(matches!(pred, Predicate::Size { .. }));
+    }
+
+    #[test]
+    fn deserializes_count_distinct() {
+        let node = parse(json!({ "field": "logins[*].country", "count_distinct": { "gt": 3 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        let pred = leaf.to_predicate().unwrap();
+        assert!(matches!(pred, Predicate::CountDistinct { .. }));
+    }
+
+    #[test]
+    fn deserializes_sum() {
+        let node = parse(json!({ "field": "transactions[*].amount", "sum": { "gt": 10000 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(matches!(leaf.to_predicate().unwrap(), Predicate::Sum { .. }));
+    }
+
+    #[test]
+    fn deserializes_min() {
+        let node = parse(json!({ "field": "risk[*].score", "min": { "lt": 20 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(matches!(leaf.to_predicate().unwrap(), Predicate::Min { .. }));
+    }
+
+    #[test]
+    fn deserializes_max() {
+        let node = parse(json!({ "field": "risk[*].score", "max": { "gt": 80 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(matches!(leaf.to_predicate().unwrap(), Predicate::Max { .. }));
+    }
+
+    #[test]
+    fn deserializes_avg() {
+        let node = parse(json!({ "field": "requests[*].size", "avg": { "gt": 500 } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(matches!(leaf.to_predicate().unwrap(), Predicate::Avg { .. }));
+    }
+
+    #[test]
+    fn any_with_invalid_regex_fails_at_construction() {
+        let node = parse(json!({ "field": "events[*].path", "any": { "matches": "[invalid" } }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(leaf.to_predicate().is_err());
+    }
+
+    #[test]
+    fn matches_bad_pattern_fails_at_construction() {
+        let node = parse(json!({ "field": "url.path", "matches": "[invalid" }));
+        let ConditionNode::Leaf(leaf) = node else { panic!("expected Leaf") };
+        assert!(leaf.to_predicate().is_err());
     }
 }

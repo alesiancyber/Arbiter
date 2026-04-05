@@ -31,12 +31,8 @@ pub enum EngineError {
     #[error("Field '{path}' is not a valid timestamp: {reason}")]
     InvalidTimestamp { path: String, reason: String },
 
-    // Scoring
-    #[error("Tag '{tag}' score overflows i64")]
-    ScoreOverflow { tag: String },
-
     // Validation
-    #[error("Rule '{rule}': '{field}' may not be referenced inside a tag condition")]
+    #[error("Rule '{rule}': '{field}' may not be referenced inside a signal condition")]
     ForbiddenContextField { rule: String, field: String },
 
     // Internal
@@ -66,10 +62,10 @@ mod tests {
         assert!(e.to_string().contains("out of bounds"));
 
         let e = EngineError::ForbiddenContextField {
-            rule: "my_tag".into(),
+            rule: "my_signal".into(),
             field: "_score".into(),
         };
         assert!(e.to_string().contains("_score"));
-        assert!(e.to_string().contains("my_tag"));
+        assert!(e.to_string().contains("my_signal"));
     }
 }

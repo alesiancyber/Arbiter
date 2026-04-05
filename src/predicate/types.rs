@@ -1,4 +1,5 @@
 use crate::error::{EngineError, Result};
+use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -26,6 +27,20 @@ impl ComparisonOp {
     }
 }
 
+/// A single-element test used by `any` and `all` array aggregations.
+///
+/// Covers the same predicate kinds as top-level leaf predicates, but operates
+/// on each array element directly rather than on a document field path.
+/// Regex variants are compiled at construction time.
+#[derive(Debug, Clone)]
+pub enum ElementTest {
+    Comparison { op: ComparisonOp, value: Value },
+    Contains(String),
+    StartsWith(String),
+    EndsWith(String),
+    Regex(Regex),
+}
+
 /// A fully typed, validated predicate ready for evaluation.
 ///
 /// Constructed from `LeafPredicate` (the raw deserialized JSON form) via
@@ -39,7 +54,8 @@ pub enum Predicate {
     Contains   { path: String, substring: String },
     StartsWith { path: String, prefix: String },
     EndsWith   { path: String, suffix: String },
-    Regex      { path: String, pattern: String },
+    // Compiled at construction time — no allocation at eval time.
+    Regex      { path: String, compiled: Regex },
 
     // Membership
     In { path: String, values: Vec<Value> },
@@ -57,8 +73,8 @@ pub enum Predicate {
     Exists { path: String },
 
     // Array aggregations (Rust Iterator / SQL / SIGMA)
-    Any           { path: String, op: ComparisonOp, value: Value },
-    All           { path: String, op: ComparisonOp, value: Value },
+    Any { path: String, test: ElementTest },
+    All { path: String, test: ElementTest },
     Count         { path: String, filter: Option<(ComparisonOp, Value)>, op: ComparisonOp, threshold: i64 },
     CountDistinct { path: String, op: ComparisonOp, threshold: i64 },
     Sum           { path: String, op: ComparisonOp, threshold: f64 },
