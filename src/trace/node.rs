@@ -1,4 +1,5 @@
 use crate::trace::status::EvalStatus;
+use serde::Serialize;
 use serde_json::Value;
 
 /// A trace node mirroring the shape of the ConditionNode tree that produced it.
@@ -7,7 +8,8 @@ use serde_json::Value;
 /// short-circuit logic carry [`EvalStatus::Skip`] rather than being omitted,
 /// so the trace is fully auditable: an analyst sees what fired, what failed,
 /// and what was never evaluated and why.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TraceNode {
     /// A single predicate evaluation at a leaf of the condition tree.
     Leaf {
@@ -16,8 +18,10 @@ pub enum TraceNode {
         status: EvalStatus,
         /// The value actually found in the document at the evaluated path.
         /// `None` when the field was absent or the predicate aggregates multiple values.
+        #[serde(skip_serializing_if = "Option::is_none")]
         actual_value: Option<Value>,
         /// The value the predicate expected (for display in analyst output).
+        #[serde(skip_serializing_if = "Option::is_none")]
         expected_value: Option<Value>,
         /// `true` when the field path resolved to nothing in the document.
         field_absent: bool,

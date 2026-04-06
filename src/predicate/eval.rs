@@ -1,6 +1,7 @@
 use crate::error::{EngineError, Result};
 use crate::field::resolver::{resolve, resolve_all};
 use crate::predicate::types::{ComparisonOp, ElementTest, Predicate};
+use crate::predicate::value_source::ValueSource;
 use ipnet::IpNet;
 use regex::Regex;
 use serde_json::Value;
@@ -55,40 +56,55 @@ pub fn eval_predicate(pred: &Predicate, doc: &Value) -> Result<(bool, Option<Val
 fn eval_comparison(
     path: &str,
     op: &ComparisonOp,
-    expected: &Value,
+    expected: &ValueSource,
     doc: &Value,
 ) -> Result<(bool, Option<Value>, bool)> {
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
-        Some(actual) => Ok((compare_values(actual, op, expected), Some(actual.clone()), false)),
+        Some(actual) => {
+            let rhs = match expected.resolve(doc)? {
+                Some(v) => v,
+                None    => return Ok((false, Some(actual.clone()), false)),
+            };
+            Ok((compare_values(actual, op, &rhs), Some(actual.clone()), false))
+        }
     }
 }
 
-fn eval_contains(path: &str, substring: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
+fn eval_contains(path: &str, source: &ValueSource, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
         Some(actual) => {
-            let matched = actual.as_str().map_or(false, |s| s.contains(substring));
+            let matched = match source.resolve_str(doc)? {
+                Some(sub) => actual.as_str().is_some_and(|s| s.contains(sub.as_str())),
+                None      => false,
+            };
             Ok((matched, Some(actual.clone()), false))
         }
     }
 }
 
-fn eval_starts_with(path: &str, prefix: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
+fn eval_starts_with(path: &str, source: &ValueSource, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
         Some(actual) => {
-            let matched = actual.as_str().map_or(false, |s| s.starts_with(prefix));
+            let matched = match source.resolve_str(doc)? {
+                Some(pfx) => actual.as_str().is_some_and(|s| s.starts_with(pfx.as_str())),
+                None      => false,
+            };
             Ok((matched, Some(actual.clone()), false))
         }
     }
 }
 
-fn eval_ends_with(path: &str, suffix: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
+fn eval_ends_with(path: &str, source: &ValueSource, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
         Some(actual) => {
-            let matched = actual.as_str().map_or(false, |s| s.ends_with(suffix));
+            let matched = match source.resolve_str(doc)? {
+                Some(sfx) => actual.as_str().is_some_and(|s| s.ends_with(sfx.as_str())),
+                None      => false,
+            };
             Ok((matched, Some(actual.clone()), false))
         }
     }
@@ -98,7 +114,7 @@ fn eval_regex(path: &str, compiled: &Regex, doc: &Value) -> Result<(bool, Option
     match resolve(doc, path)? {
         None         => Ok((false, None, true)),
         Some(actual) => {
-            let matched = actual.as_str().map_or(false, |s| compiled.is_match(s));
+            let matched = actual.as_str().is_some_and(|s| compiled.is_match(s));
             Ok((matched, Some(actual.clone()), false))
         }
     }
@@ -147,7 +163,7 @@ fn eval_cidr(path: &str, cidr: &str, doc: &Value) -> Result<(bool, Option<Value>
             let matched = actual
                 .as_str()
                 .and_then(|s| s.parse::<IpAddr>().ok())
-                .map_or(false, |ip| network.contains(&ip));
+                .is_some_and(|ip| network.contains(&ip));
             Ok((matched, Some(actual.clone()), false))
         }
     }
@@ -184,10 +200,10 @@ fn eval_exists(path: &str, doc: &Value) -> Result<(bool, Option<Value>, bool)> {
 fn apply_element_test(test: &ElementTest, value: &Value) -> bool {
     match test {
         ElementTest::Comparison { op, value: expected } => compare_values(value, op, expected),
-        ElementTest::Contains(sub)    => value.as_str().map_or(false, |s| s.contains(sub.as_str())),
-        ElementTest::StartsWith(pfx)  => value.as_str().map_or(false, |s| s.starts_with(pfx.as_str())),
-        ElementTest::EndsWith(sfx)    => value.as_str().map_or(false, |s| s.ends_with(sfx.as_str())),
-        ElementTest::Regex(re)        => value.as_str().map_or(false, |s| re.is_match(s)),
+        ElementTest::Contains(sub)    => value.as_str().is_some_and(|s| s.contains(sub.as_str())),
+        ElementTest::StartsWith(pfx)  => value.as_str().is_some_and(|s| s.starts_with(pfx.as_str())),
+        ElementTest::EndsWith(sfx)    => value.as_str().is_some_and(|s| s.ends_with(sfx.as_str())),
+        ElementTest::Regex(re)        => value.as_str().is_some_and(|s| re.is_match(s)),
     }
 }
 
@@ -349,12 +365,15 @@ mod tests {
         })
     }
 
+    fn lit(v: serde_json::Value) -> ValueSource { ValueSource::Literal(v) }
+    fn lit_str(s: &str) -> ValueSource { ValueSource::Literal(json!(s)) }
+
     #[test]
     fn comparison_eq_string_matches() {
         let pred = Predicate::Comparison {
             path: "login.result".into(),
             op: ComparisonOp::Eq,
-            value: json!("failure"),
+            value: lit(json!("failure")),
         };
         let (matched, actual, absent) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
@@ -367,7 +386,7 @@ mod tests {
         let pred = Predicate::Comparison {
             path: "user.risk_score".into(),
             op: ComparisonOp::Eq,
-            value: json!(5),
+            value: lit(json!(5)),
         };
         let (matched, actual, absent) = eval_predicate(&pred, &doc()).unwrap();
         assert!(!matched);
@@ -380,7 +399,7 @@ mod tests {
         let pred = Predicate::Comparison {
             path: "login.attempts".into(),
             op: ComparisonOp::Gt,
-            value: json!(2),
+            value: lit(json!(2)),
         };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
@@ -388,21 +407,21 @@ mod tests {
 
     #[test]
     fn contains_matches_substring() {
-        let pred = Predicate::Contains { path: "url.path".into(), substring: "admin".into() };
+        let pred = Predicate::Contains { path: "url.path".into(), substring: lit_str("admin") };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
     }
 
     #[test]
     fn starts_with_matches() {
-        let pred = Predicate::StartsWith { path: "url.path".into(), prefix: "/admin".into() };
+        let pred = Predicate::StartsWith { path: "url.path".into(), prefix: lit_str("/admin") };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
     }
 
     #[test]
     fn ends_with_matches() {
-        let pred = Predicate::EndsWith { path: "url.path".into(), suffix: ".php".into() };
+        let pred = Predicate::EndsWith { path: "url.path".into(), suffix: lit_str(".php") };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched);
     }
@@ -647,7 +666,7 @@ mod tests {
         let pred = Predicate::Comparison {
             path: "login.attempts".into(),
             op: ComparisonOp::Eq,
-            value: json!(3.0), // doc has integer 3
+            value: lit(json!(3.0)), // doc has integer 3
         };
         let (matched, _, _) = eval_predicate(&pred, &doc()).unwrap();
         assert!(matched, "integer 3 and float 3.0 should compare equal");
@@ -774,7 +793,7 @@ mod tests {
     fn contains_on_numeric_field_is_false_not_error() {
         let pred = Predicate::Contains {
             path: "login.attempts".into(), // integer, not a string
-            substring: "3".into(),
+            substring: lit_str("3"),
         };
         let (matched, _, absent) = eval_predicate(&pred, &doc()).unwrap();
         assert!(!matched);
@@ -785,7 +804,7 @@ mod tests {
     fn starts_with_on_numeric_field_is_false_not_error() {
         let pred = Predicate::StartsWith {
             path: "login.attempts".into(),
-            prefix: "3".into(),
+            prefix: lit_str("3"),
         };
         let (matched, _, absent) = eval_predicate(&pred, &doc()).unwrap();
         assert!(!matched);

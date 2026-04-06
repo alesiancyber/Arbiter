@@ -1,4 +1,5 @@
-use crate::condition::node::{ConditionNode, LeafPredicate};
+use crate::condition::leaf::LeafPredicate;
+use crate::condition::node::ConditionNode;
 use crate::error::Result;
 use crate::predicate::eval::eval_predicate;
 use crate::predicate::types::{ElementTest, Predicate};
@@ -103,7 +104,7 @@ fn skip_trace(node: &ConditionNode) -> TraceNode {
         },
         ConditionNode::Leaf(leaf) => TraceNode::Leaf {
             expr: leaf.field.as_deref()
-                .or_else(|| leaf.exists.as_deref())
+                .or(leaf.exists.as_deref())
                 .unwrap_or("(unknown)")
                 .to_string(),
             status: EvalStatus::Skip,
@@ -117,9 +118,9 @@ fn skip_trace(node: &ConditionNode) -> TraceNode {
 fn format_expr(pred: &Predicate) -> String {
     match pred {
         Predicate::Comparison { path, op, value }    => format!("{path} {} {value}", op.as_str()),
-        Predicate::Contains   { path, substring }    => format!("{path} contains {substring:?}"),
-        Predicate::StartsWith { path, prefix }       => format!("{path} starts_with {prefix:?}"),
-        Predicate::EndsWith   { path, suffix }       => format!("{path} ends_with {suffix:?}"),
+        Predicate::Contains   { path, substring }    => format!("{path} contains {substring}"),
+        Predicate::StartsWith { path, prefix }       => format!("{path} starts_with {prefix}"),
+        Predicate::EndsWith   { path, suffix }       => format!("{path} ends_with {suffix}"),
         Predicate::Regex      { path, compiled }      => format!("{path} matches {:?}", compiled.as_str()),
         Predicate::In         { path, values }       => format!("{path} in {values:?}"),
         Predicate::Size       { path, op, threshold }  => format!("size({path}) {} {threshold}", op.as_str()),
@@ -152,7 +153,7 @@ fn format_element_test(test: &ElementTest) -> String {
 
 fn expected_for_trace(pred: &Predicate) -> Option<Value> {
     match pred {
-        Predicate::Comparison { value, .. }     => Some(value.clone()),
+        Predicate::Comparison { value, .. }     => Some(value.to_trace_value()),
         Predicate::In { values, .. }            => Some(Value::Array(values.clone())),
         Predicate::Size { threshold, .. }       => Some(Value::Number((*threshold).into())),
         Predicate::Any { test, .. } | Predicate::All { test, .. } => match test {

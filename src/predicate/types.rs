@@ -1,4 +1,5 @@
 use crate::error::{EngineError, Result};
+use crate::predicate::value_source::ValueSource;
 use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
@@ -48,12 +49,12 @@ pub enum ElementTest {
 #[derive(Debug, Clone)]
 pub enum Predicate {
     // Scalar
-    Comparison { path: String, op: ComparisonOp, value: Value },
+    Comparison { path: String, op: ComparisonOp, value: ValueSource },
 
     // String (CEL + SIGMA)
-    Contains   { path: String, substring: String },
-    StartsWith { path: String, prefix: String },
-    EndsWith   { path: String, suffix: String },
+    Contains   { path: String, substring: ValueSource },
+    StartsWith { path: String, prefix: ValueSource },
+    EndsWith   { path: String, suffix: ValueSource },
     // Compiled at construction time — no allocation at eval time.
     Regex      { path: String, compiled: Regex },
 

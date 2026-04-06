@@ -1,5 +1,8 @@
+use serde::Serialize;
+
 /// The evaluation status of a condition node.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvalStatus {
     /// The condition evaluated to true.
     Pass,
